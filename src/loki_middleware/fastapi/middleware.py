@@ -16,6 +16,7 @@ from ..utils.bodies import (
     is_textual,
     max_body_capture_bytes,
 )
+from ..utils.context import request_id_var
 from ..utils.loggers import LokiLogger
 from ..utils.notifications import notify_error_async
 from ..utils.security import (
@@ -43,6 +44,16 @@ class FastapiLokiMiddleware(BaseHTTPMiddleware):
             return await call_next(request)
 
         request_id: str = str(uuid4())
+        # Expose the request id to business logs (LokiEventLogger / send_log)
+        token = request_id_var.set(request_id)
+        try:
+            return await self._dispatch_logged(request, call_next, request_id)
+        finally:
+            request_id_var.reset(token)
+
+    async def _dispatch_logged(
+        self, request: Request, call_next: Callable, request_id: str
+    ) -> Response:
         response: Response | None = None
         response_dict: dict = {}
         request_dict: dict = {}

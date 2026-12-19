@@ -69,6 +69,66 @@ MIDDLEWARE = [
     "loki_middleware.django.middleware.DjangoLokiMiddleware",
 ]
 ```
+## 🧾 Application events with custom labels
+
+The middleware logs every HTTP request. To log your **own application
+events** with **custom Loki labels**, use `LokiEventLogger` or the
+`send_log` helper. Any keyword argument becomes a Loki label, so you choose
+the labels that fit your domain.
+
+Example: an application that sends notifications and wants a `channel` label
+(`email`, `sms`, `push`...):
+
+```python
+from loki_middleware import LokiEventLogger, send_log
+
+# One logger per kind of event, created once (e.g. at module level)
+notifications = LokiEventLogger("notifications")
+
+notifications.info(
+    {"user_id": 42, "template": "welcome", "duration_ms": 180},
+    channel="email",  # -> Loki label channel="email"
+)
+notifications.error(
+    {"user_id": 42, "template": "password_reset", "reason": "provider timeout"},
+    channel="sms",
+    env="DEV",  # -> overrides the environment label
+)
+
+# Static labels set once, child loggers with bind()
+push = LokiEventLogger("notifications", labels={"channel": "push"})
+push.bind(platform="android").info({"user_id": 42, "template": "reminder"})
+
+# One-shot helper
+send_log({"user_id": 42, "template": "digest"}, channel="email", level="warning")
+```
+
+In Grafana, `channel` then appears in the label list, next to `service`,
+`environment`, `application`...:
+
+```logql
+{channel="email", environment="DEV"} | json | duration_ms > 1000
+```
+
+- **Link with the HTTP request**: inside a request handled by the FastAPI or
+  Django middleware, the event automatically contains the `request_id` of that
+  request (same value as the `X-API-Request-ID` header and the request log).
+  `get_request_id()` returns it. Outside a request (worker, cron, script),
+  pass it yourself in the message: an existing `request_id` key is kept.
+- **Redaction**: keys listed in `LOKI_SENSITIVE_FIELDS` are masked, as in the
+  middleware.
+- **Never raises**: if Loki is down, the event is dropped and an error is
+  printed in the console; your application code is not affected.
+- **Levels**: `debug`, `info`, `warning`, `error`, `critical` (Loki label `severity`).
+- **Label rules**: letters, digits and `_`, not starting with a digit;
+  `severity` and `logger` are reserved. The `logger` label is
+  `loki_middleware.events.<name>`.
+
+> ⚠️ **Keep labels low-cardinality.** Loki creates one stream per distinct
+> combination of labels: use them for a few possible values (event type,
+> channel, platform, status). User ids, durations, references... go in the
+> message, never in labels.
+
 ## ⚙️ Configuration for both FastAPI and Django
 
 ### Environment Variables

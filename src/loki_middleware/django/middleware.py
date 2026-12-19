@@ -4,6 +4,7 @@ from uuid import uuid4
 
 from ..geoip import locate
 from ..utils.bodies import describe_body, exceeds_capture_limit
+from ..utils.context import request_id_var
 from ..utils.loggers import ConsoleLogger, LokiLogger
 from ..utils.notifications import notify_error_async
 from ..utils.security import get_client_ip, redact_path, sensitive_fields_from_env
@@ -66,8 +67,16 @@ class DjangoLokiMiddleware:
                 notify_error_async(request.method, request.path_info, e)
                 raise
 
-        start_time = time.perf_counter()
         request_id = self._generate_request_id()
+        # Expose the request id to business logs (LokiEventLogger / send_log)
+        token = request_id_var.set(request_id)
+        try:
+            return self._call_logged(request, request_id)
+        finally:
+            request_id_var.reset(token)
+
+    def _call_logged(self, request, request_id):
+        start_time = time.perf_counter()
         # Read the body *before* the view: once a view has consumed a
         # multipart stream, request.body raises RawPostDataException.
         raw_body = self._read_body(request)
