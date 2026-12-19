@@ -90,9 +90,13 @@ REQUEST_HOST=api.example.com
 LOKI_SENSITIVE_FIELDS=password,token,authorization
 LOKI_MASK_VALUE=********
 
-# Optional body limits. NOT set by default: bodies are logged in full.
-# LOKI_MAX_BODY_LOG_SIZE=10000          # chars kept in the log for a body
-# LOKI_MAX_BODY_CAPTURE_BYTES=1048576   # bodies above this are not buffered
+# Body limits.
+# LOKI_MAX_BODY_LOG_SIZE: unset = non-JSON FastAPI responses truncated at 1000
+# chars (as before), everything else in full. When set, applies to all bodies;
+# 0 = no limit at all.
+# LOKI_MAX_BODY_LOG_SIZE=5000
+# LOKI_MAX_BODY_CAPTURE_BYTES: no limit by default; bodies above it are not buffered.
+# LOKI_MAX_BODY_CAPTURE_BYTES=1048576
 
 # Client IP: X-Real-IP, then the first X-Forwarded-For entry (default).
 # Hardening if your app is reachable without a proxy, or behind N proxies:
@@ -211,7 +215,7 @@ The middleware contains a placeholder for extracting OpenTelemetry trace/span co
 ## 📈 Performance Considerations
 
 - **Geolocation**: local MMDB lookups (microseconds) with an in-process LRU cache — no network call per request
-- **Body size limits**: none by default — request and response bodies are logged in full. If you need to cap log volume or memory, set `LOKI_MAX_BODY_LOG_SIZE` and/or `LOKI_MAX_BODY_CAPTURE_BYTES`. Multipart uploads are summarised instead of dumped
+- **Body size limits**: as before, non-JSON FastAPI responses are truncated at 1000 chars and other bodies are logged in full. `LOKI_MAX_BODY_LOG_SIZE` changes that limit for all bodies (`0` = no limit); `LOKI_MAX_BODY_CAPTURE_BYTES` (no limit by default) avoids buffering very large bodies. Multipart uploads are summarised instead of dumped
 - **Streaming responses**: server-sent events are passed through untouched (buffering them blocked the stream)
 - **Client disconnections**: Gracefully handled without errors
 

@@ -75,7 +75,7 @@ def test_redact_path_with_user_keys():
 
 
 def test_truncate():
-    assert truncate("abcdef", 3).startswith("abc... <truncated")
+    assert truncate("abcdef", 3) == "abc..."
     assert truncate("abc", 3) == "abc"
     assert truncate("x" * 50_000) == "x" * 50_000  # unlimited by default
 
@@ -104,7 +104,7 @@ def test_large_json_is_redacted_before_truncation(monkeypatch):
     monkeypatch.setenv("LOKI_SENSITIVE_FIELDS", "password")
     body = b'{"password": "hunter2", "data": "' + b"x" * 200 + b'"}'
     out = describe_body(body, "application/json")
-    assert isinstance(out, str) and "hunter2" not in out and "truncated" in out
+    assert isinstance(out, str) and "hunter2" not in out and out.endswith("...")
 
 
 @pytest.fixture

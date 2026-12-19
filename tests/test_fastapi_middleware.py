@@ -191,18 +191,35 @@ def test_geolocation_uses_local_database(full_app, caplog, monkeypatch, tmp_path
         geoip.reset_locator()
 
 
-def test_text_response_not_truncated_by_default(caplog, monkeypatch):
+@pytest.fixture
+def big_text_app() -> FastAPI:
     from fastapi.responses import PlainTextResponse
 
-    monkeypatch.delenv("LOKI_MAX_BODY_LOG_SIZE", raising=False)
-    monkeypatch.delenv("LOKI_MAX_BODY_CAPTURE_BYTES", raising=False)
     app = FastAPI()
     app.add_middleware(FastapiLokiMiddleware)
 
     @app.get("/big")
     def big() -> PlainTextResponse:
-        return PlainTextResponse("x" * 50_000)
+        return PlainTextResponse("x" * 5000)
 
+    return app
+
+
+def test_text_response_truncated_at_1000_by_default(big_text_app, caplog, monkeypatch):
+    monkeypatch.delenv("LOKI_MAX_BODY_LOG_SIZE", raising=False)
     with caplog.at_level(logging.INFO):
-        TestClient(app).get("/big")
-    assert _last_log(caplog)["response_body"] == "x" * 50_000
+        r = TestClient(big_text_app).get("/big")
+    assert len(r.text) == 5000  # the client always gets the full body
+    body = _last_log(caplog)["response_body"]
+    assert body.startswith("x" * 1000 + "...") and "x" * 1001 not in body
+
+
+@pytest.mark.parametrize(("value", "kept"), [("2000", 2000), ("0", 5000)])
+def test_text_response_limit_configurable(
+    big_text_app, caplog, monkeypatch, value, kept
+):
+    monkeypatch.setenv("LOKI_MAX_BODY_LOG_SIZE", value)
+    with caplog.at_level(logging.INFO):
+        TestClient(big_text_app).get("/big")
+    body = _last_log(caplog)["response_body"]
+    assert "x" * kept in body and "x" * (kept + 1) not in body

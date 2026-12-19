@@ -22,6 +22,7 @@ from ..utils.security import (
     get_client_ip,
     redact_path,
     sensitive_fields_from_env,
+    text_response_log_size,
 )
 
 DEFAULT_EXCLUDE_PATHS = ["/health", "/docs", "/healthcheck", "/metrics"]
@@ -289,7 +290,8 @@ class FastapiLokiMiddleware(BaseHTTPMiddleware):
 
     async def _capture_response_body(self, response: Response) -> object:
         """Capture the response body for logging: JSON is parsed, other text
-        is logged in full (no limit unless LOKI_MAX_BODY_LOG_SIZE is set).
+        is truncated to 1000 chars by default (as before), configurable with
+        LOKI_MAX_BODY_LOG_SIZE (0 = unlimited).
 
         Server-sent events are never buffered (buffering an endless stream
         blocked it); binary payloads are summarised; with
@@ -297,6 +299,7 @@ class FastapiLokiMiddleware(BaseHTTPMiddleware):
         """
         content_type = response.headers.get("content-type", "")
         length = response.headers.get("content-length")
+        text_limit = text_response_log_size()
 
         if hasattr(response, "body_iterator"):
             if content_type.startswith("text/event-stream"):
@@ -322,11 +325,11 @@ class FastapiLokiMiddleware(BaseHTTPMiddleware):
                     yield chunk
 
             response.body_iterator = replay()
-            return describe_body(b"".join(chunks), content_type)
+            return describe_body(b"".join(chunks), content_type, text_limit)
 
         body = getattr(response, "body", None)
         if isinstance(body, bytes | bytearray | memoryview):
-            return describe_body(bytes(body), content_type)
+            return describe_body(bytes(body), content_type, text_limit)
         return None
 
     async def _execute_request(

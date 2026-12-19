@@ -147,6 +147,15 @@ def redact_path(path: str, fields: list[str], mask: str = DEFAULT_MASK) -> str:
 # ---------------------------------------------------------------------------
 
 
+DEFAULT_TEXT_RESPONSE_LOG_SIZE = 1000  # historical FastAPI behaviour
+
+
+def text_response_log_size() -> int:
+    """Limit for non-JSON FastAPI response bodies: 1000 chars by default (as in
+    previous versions), overridden by LOKI_MAX_BODY_LOG_SIZE (0 = unlimited)."""
+    return env_int("LOKI_MAX_BODY_LOG_SIZE", DEFAULT_TEXT_RESPONSE_LOG_SIZE)
+
+
 def max_body_log_size() -> int:
     return env_int("LOKI_MAX_BODY_LOG_SIZE", DEFAULT_MAX_BODY_LOG_SIZE)
 
@@ -155,5 +164,5 @@ def truncate(text: str, limit: int | None = None) -> str:
     """Truncate ``text`` to ``limit`` chars; a limit <= 0 means unlimited."""
     limit = max_body_log_size() if limit is None else limit
     if limit > 0 and len(text) > limit:
-        return f"{text[:limit]}... <truncated, {len(text)} chars total>"
+        return f"{text[:limit]}..."  # same marker as previous versions
     return text

@@ -43,13 +43,16 @@ def exceeds_capture_limit(size: int) -> bool:
     return cap > 0 and size > cap
 
 
-def describe_body(raw: bytes | None, content_type: str | None) -> Any:
+def describe_body(
+    raw: bytes | None, content_type: str | None, text_limit: int | None = None
+) -> Any:
     """Return a JSON-serialisable representation of ``raw`` for logging.
 
     JSON is parsed (replaced by a truncated string only if a limit is set), forms are
     parsed into a dict, multipart/binary payloads are summarised, never dumped.
     No size limit is applied unless LOKI_MAX_BODY_LOG_SIZE or
-    LOKI_MAX_BODY_CAPTURE_BYTES is set.
+    LOKI_MAX_BODY_CAPTURE_BYTES is set; ``text_limit`` overrides the limit
+    for non-JSON text bodies (<= 0 means unlimited).
     """
     if not raw:
         return None
@@ -72,7 +75,7 @@ def describe_body(raw: bytes | None, content_type: str | None) -> Any:
         try:
             parsed = json.loads(text)
         except ValueError:
-            return truncate(text, limit)
+            return truncate(text, text_limit if text_limit is not None else limit)
         if 0 < limit < len(text):
             # Redact *before* truncating: once turned into a string, the
             # logger can no longer find sensitive keys in it.
@@ -86,4 +89,4 @@ def describe_body(raw: bytes | None, content_type: str | None) -> Any:
     if ct.startswith("application/x-www-form-urlencoded"):
         form = parse_qs(text, keep_blank_values=True)
         return {k: v[0] if len(v) == 1 else v for k, v in form.items()}
-    return truncate(text, limit)
+    return truncate(text, text_limit if text_limit is not None else limit)

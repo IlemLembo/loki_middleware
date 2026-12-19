@@ -18,7 +18,7 @@ pour qu'il n'y ait aucune surprise.
 | Géolocalisation | Une requête HTTP vers ipinfo.io (via `geocoder`) **à chaque requête** ; l'IP de vos utilisateurs part chez un tiers | Lecture d'une **base locale** (DB-IP Lite ou MaxMind GeoLite2), mise à jour automatiquement en arrière-plan |
 | Activation de la géolocalisation | FastAPI : toujours active ; Django : `LOKI_ENABLE_GEOLOCATION=true` | **Identique** (FastAPI : active par défaut, désactivable ; Django : opt-in) |
 | Caviardage | Clés listées dans `LOKI_SENSITIVE_FIELDS` | **Identique**, et s'applique aussi aux listes d'objets et aux paramètres d'URL (`?token=...`) |
-| Taille des corps journalisés | Corps des requêtes complets ; réponses texte non-JSON (FastAPI) tronquées à 1000 caractères | **Aucune limite par défaut**, réponses texte comprises ; limites optionnelles |
+| Taille des corps journalisés | Corps des requêtes complets ; réponses texte non-JSON (FastAPI) tronquées à 1000 caractères | **Identique**, et la limite est désormais réglable avec `LOKI_MAX_BODY_LOG_SIZE` (`0` = aucune limite) |
 | IP client | `X-Real-IP` puis `X-Forwarded-For` | **Identique**, mais la valeur est validée, et seule la première IP de `X-Forwarded-For` est gardée |
 | Alertes Telegram | Envoi synchrone ; une erreur d'envoi pouvait faire échouer la requête | Envoi en arrière-plan, contenu échappé, token jamais écrit dans les logs |
 | Streaming (SSE) FastAPI | Mis en mémoire tampon par le middleware (flux bloqué) | Transmis tel quel |
@@ -119,8 +119,6 @@ LOKI_GEOIP_MAXMIND_LICENSE_KEY=...
 
 - [ ] Déployer.
 - [ ] Surveiller pendant les premières heures :
-  - le **volume de logs** : les réponses texte de FastAPI ne sont plus tronquées à
-    1000 caractères (voir section 3) ;
   - la présence de `request_location` après le téléchargement de la base ;
   - l'absence de messages `GeoIP database update failed` (accès réseau, droits d'écriture).
 
@@ -141,7 +139,7 @@ nouvelles variables d'environnement sont simplement ignorées par l'ancienne ver
 | `request_location` | Toujours une chaîne, ex. `"Paris, Île-de-France, France"`, ou `"None, None, None"` si inconnu | `"Paris, Île-de-France, France"`, parties manquantes omises, `null` si inconnu ou IP privée | Remplacez les filtres sur `"None, None, None"` par un test de valeur vide. Les filtres du type `request_location=~"Paris.*"` fonctionnent toujours |
 | `request_ip` (FastAPI) | Valeur brute de `X-Forwarded-For`, ex. `"1.2.3.4, 10.0.0.1"` | Première IP valide : `"1.2.3.4"` | Ajustez les filtres qui comptaient sur la liste complète |
 | `request_ip` (en-tête invalide) | Valeur brute de l'en-tête, quelle qu'elle soit | IP de la connexion | Aucune |
-| `response_body` (FastAPI, texte non-JSON) | Tronqué à 1000 caractères + `...` | **Complet** | Surveillez le volume. Pour plafonner : `LOKI_MAX_BODY_LOG_SIZE` |
+| `response_body` (FastAPI, texte non-JSON) | Tronqué à 1000 caractères + `...` | **Identique** par défaut | Pour changer la limite : `LOKI_MAX_BODY_LOG_SIZE` (`0` = complet) |
 | `request_body` multipart (upload de fichiers) | Contenu brut (FastAPI), ou erreur (Django) | `"<multipart body, N bytes>"` | Aucune |
 | Corps binaires (images, PDF...) | Contenu brut ou message d'erreur de décodage | `"<binary body (type), N bytes>"` | Aucune |
 | `request_body` formulaire (Django) | Chaîne brute `"a=1&b=2"` | Objet `{"a": "1", "b": "2"}` (comme FastAPI) | Ajustez les requêtes `| json` qui lisaient la chaîne |
@@ -169,7 +167,7 @@ Nouvelles variables, **toutes optionnelles** :
 | `LOKI_GEOIP_DOWNLOAD_URL` | *(vide)* | Miroir HTTPS personnalisé |
 | `LOKI_GEOIP_MAXMIND_ACCOUNT_ID` / `LOKI_GEOIP_MAXMIND_LICENSE_KEY` | *(vide)* | Identifiants MaxMind |
 | `LOKI_GEOIP_MAX_DOWNLOAD_MB` | `512` | Taille maximale acceptée au téléchargement |
-| `LOKI_MAX_BODY_LOG_SIZE` | **aucune limite** | Nombre max de caractères d'un corps dans les logs |
+| `LOKI_MAX_BODY_LOG_SIZE` | *(non défini)* : réponses texte non-JSON FastAPI tronquées à **1000** caractères comme avant, le reste complet | Si défini : limite (en caractères) appliquée à tous les corps ; `0` = aucune limite |
 | `LOKI_MAX_BODY_CAPTURE_BYTES` | **aucune limite** | Corps plus gros non mis en mémoire pour la journalisation |
 | `LOKI_TRUST_PROXY_HEADERS` | `true` | `false` pour ignorer `X-Real-IP` / `X-Forwarded-For` |
 | `LOKI_TRUSTED_PROXY_COUNT` | *(non défini)* | Nombre de proxys devant l'app : l'IP est prise N positions depuis la droite de `X-Forwarded-For` |
