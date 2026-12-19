@@ -1,0 +1,82 @@
+"""Turn raw HTTP bodies into safe, bounded values for structured logs."""
+
+from __future__ import annotations
+
+import json
+import os
+from typing import Any
+from urllib.parse import parse_qs
+
+from .security import (
+    DEFAULT_MASK,
+    env_int,
+    max_body_log_size,
+    redact,
+    sensitive_fields_from_env,
+    truncate,
+)
+
+TEXTUAL_TYPES = (
+    "text/",
+    "application/json",
+    "application/problem+json",
+    "application/xml",
+    "application/x-www-form-urlencoded",
+    "application/javascript",
+)
+
+DEFAULT_MAX_BODY_CAPTURE_BYTES = 1024 * 1024
+
+
+def max_body_capture_bytes() -> int:
+    """Bodies larger than this are never buffered for logging."""
+    return env_int("LOKI_MAX_BODY_CAPTURE_BYTES", DEFAULT_MAX_BODY_CAPTURE_BYTES)
+
+
+def is_textual(content_type: str) -> bool:
+    ct = (content_type or "").lower()
+    return ct.startswith(TEXTUAL_TYPES) or "+json" in ct
+
+
+def describe_body(raw: bytes | None, content_type: str | None) -> Any:
+    """Return a JSON-serialisable representation of ``raw`` for logging.
+
+    JSON is parsed (and replaced by a truncated string if too big), forms are
+    parsed into a dict, multipart/binary payloads are summarised, never dumped.
+    """
+    if not raw:
+        return None
+    ct = (content_type or "").lower()
+    size = len(raw)
+    if ct.startswith("multipart/form-data"):
+        return f"<multipart body, {size} bytes>"
+    if not is_textual(ct) and ct:
+        return f"<binary body ({ct.split(';')[0]}), {size} bytes>"
+    if size > max_body_capture_bytes():
+        return f"<body not logged, {size} bytes>"
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return f"<undecodable body, {size} bytes>"
+    if not text.strip():
+        return None
+    limit = max_body_log_size()
+    if "json" in ct:
+        try:
+            parsed = json.loads(text)
+        except ValueError:
+            return truncate(text, limit)
+        if len(text) > limit:
+            # Redact *before* truncating: once turned into a string, the
+            # logger can no longer find sensitive keys in it.
+            masked = redact(
+                parsed,
+                sensitive_fields_from_env(),
+                os.getenv("LOKI_MASK_VALUE", DEFAULT_MASK),
+            )
+            return truncate(json.dumps(masked, default=str), limit)
+        return parsed
+    if ct.startswith("application/x-www-form-urlencoded"):
+        form = parse_qs(text, keep_blank_values=True)
+        return {k: v[0] if len(v) == 1 else v for k, v in form.items()}
+    return truncate(text, limit)

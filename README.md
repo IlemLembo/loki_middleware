@@ -17,7 +17,7 @@ Middleware that captures detailed HTTP request/response data and geolocation, se
 - ✅ **Structured JSON Logging** - Machine-readable logs with consistent schema
 - ✅ **Loki Integration** - Direct push to Grafana Loki for log aggregation
 - ✅ **Distributed Tracing (partial)** - trace/span correlation is a placeholder; full OpenTelemetry extraction requires configuring OpenTelemetry in your app and is not yet fully implemented in the middleware
-- ✅ **Geolocation** - Automatic IP geolocation (city, country, coordinates)
+- ✅ **Offline Geolocation** - IP geolocation (city, country, coordinates) from a local database, refreshed automatically — client IPs are never sent to a third party
 - ✅ **Request/Response Capture** - Full body logging with content-type handling
 - ✅ **Multiple Frameworks** - FastAPI (current). Django integration is now ready.
 - ✅ **Performance Metrics** - Request execution time tracking
@@ -31,14 +31,12 @@ Middleware that captures detailed HTTP request/response data and geolocation, se
 pip install loki-middleware
 ```
 
-### Optional: With Django support
-```bash
-pip install loki-middleware[django]
-```
+### Django support
+Install Django alongside (`pip install loki-middleware django`).
 
 ### Development dependencies
 ```bash
-pip install loki-middleware[dev]
+uv sync --dev
 ```
 
 ## 🚀 Quick Start
@@ -84,10 +82,65 @@ LOKI_SERVICE=backend
 # Optional request host override used by the middleware
 REQUEST_HOST=api.example.com
 
-# Optional: comma-separated sensitive fields to redact
-LOKI_SENSITIVE_FIELDS=password,token,authorization
+# Redaction (enabled by default). Common secrets are always masked
+# (password, token, access_token, api_key, authorization, cookie, secret, ...);
+# add your own fields here (case-insensitive, nested dicts/lists included).
+LOKI_REDACT_LOGS=true
+LOKI_SENSITIVE_FIELDS=email,phone
 LOKI_MASK_VALUE=********
+
+# Body capture limits
+LOKI_MAX_BODY_LOG_SIZE=10000          # chars kept in the log for a body
+LOKI_MAX_BODY_CAPTURE_BYTES=1048576   # bodies above this are never buffered
+
+# Client IP: X-Real-IP / X-Forwarded-For are ignored unless you are behind
+# a reverse proxy that overwrites them (otherwise clients can spoof their IP).
+LOKI_TRUST_PROXY_HEADERS=false
+LOKI_TRUSTED_PROXY_COUNT=1            # number of proxies in front of the app
 ```
+
+### 🌍 Offline geolocation (local database)
+
+Geolocation is **disabled by default**. When enabled, the middleware reads a
+local [MMDB](https://maxmind.github.io/MaxMind-DB/) database: no HTTP request is
+made per client request, and client IPs never leave your server.
+
+```bash
+LOKI_ENABLE_GEOLOCATION=true
+LOKI_GEOIP_PROVIDER=dbip          # dbip (default, no account) | maxmind
+LOKI_GEOIP_EDITION=city           # city (~130 MB) | country (~10 MB)
+LOKI_GEOIP_DB_PATH=/var/lib/loki_middleware/dbip-city.mmdb  # default: ~/.cache/loki_middleware/geoip/
+LOKI_GEOIP_AUTO_UPDATE=true       # background refresh thread
+LOKI_GEOIP_UPDATE_INTERVAL_DAYS=7 # re-download when the file is older than this
+
+# Only for LOKI_GEOIP_PROVIDER=maxmind (free GeoLite2 account)
+LOKI_GEOIP_MAXMIND_ACCOUNT_ID=123456
+LOKI_GEOIP_MAXMIND_LICENSE_KEY=xxxxxxxx
+
+# Optional: your own HTTPS mirror (.mmdb, .mmdb.gz or .tar.gz)
+LOKI_GEOIP_DOWNLOAD_URL=https://mirror.example.com/dbip-city-lite.mmdb.gz
+```
+
+How updates work:
+
+- On first use the database is downloaded in a background thread (requests
+  are logged without location until it is ready — startup is never blocked).
+- Every few hours the thread checks the file age and downloads a new version
+  when it is older than `LOKI_GEOIP_UPDATE_INTERVAL_DAYS` (DB-IP publishes
+  monthly). Downloads are HTTPS-only, size-capped, validated and swapped
+  atomically; a lock file prevents several workers from downloading at once,
+  and every worker hot-reloads the new file.
+- You can also download it yourself — e.g. at Docker build time or from a
+  cron job — and set `LOKI_GEOIP_AUTO_UPDATE=false` for fully offline servers:
+
+```bash
+loki-geoip-update            # or: python -m loki_middleware.geoip
+loki-geoip-update --force
+```
+
+> The default database is [DB-IP IP to City Lite](https://db-ip.com/db/lite.php),
+> licensed under [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/):
+> if you display location data, attribute it to DB-IP.
 
 ### Configuration Notes
 
@@ -155,9 +208,9 @@ The middleware contains a placeholder for extracting OpenTelemetry trace/span co
 
 ## 📈 Performance Considerations
 
-- **Geolocation caching**: Consider implementing Redis caching for IP lookups
-- **Body size limits**: Large response bodies are truncated at ~1000 chars by the middleware; request bodies are currently captured fully (consider adding a request-size limit if needed)
-- **Streaming responses**: Handled by consuming and rebuilding the iterator; review memory implications for very large streams
+- **Geolocation**: local MMDB lookups (microseconds) with an in-process LRU cache — no network call per request
+- **Body size limits**: bodies are truncated to `LOKI_MAX_BODY_LOG_SIZE` chars in logs; multipart uploads and bodies above `LOKI_MAX_BODY_CAPTURE_BYTES` are never buffered
+- **Streaming responses**: server-sent events and responses without `Content-Length` are passed through untouched (not buffered)
 - **Client disconnections**: Gracefully handled without errors
 
 ---

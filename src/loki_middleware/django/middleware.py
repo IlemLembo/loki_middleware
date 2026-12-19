@@ -1,12 +1,12 @@
-import json
 import os
 import time
 from uuid import uuid4
 
-from geocoder import ip
-
+from ..geoip import locate
+from ..utils.bodies import describe_body, max_body_capture_bytes
 from ..utils.loggers import ConsoleLogger, LokiLogger
-from ..utils.notifications import notify_on_telegram
+from ..utils.notifications import notify_error_async
+from ..utils.security import get_client_ip, redact_path, sensitive_fields_from_env
 
 
 class DjangoLokiMiddleware:
@@ -50,80 +50,110 @@ class DjangoLokiMiddleware:
 
         # Paths to exclude from logging (e.g., health checks, static files)
         ## To control later with settings or environment variables
-        self.excluded_paths = os.getenv("LOKI_EXCLUDED_PATHS", "/health,/static").split(
-            ","
-        )
+        self.excluded_paths = [
+            p.strip().rstrip("/")
+            for p in os.getenv("LOKI_EXCLUDED_PATHS", "/health,/static").split(",")
+            if p.strip().rstrip("/")
+        ]
+        self.sensitive_fields = sensitive_fields_from_env()
 
     def __call__(self, request):
         if self._should_not_log(request.path):
             try:
                 return self.get_response(request)
             except Exception as e:
-                if os.getenv("ENABLE_TELEGRAM_NOTIFICATION", "false").lower() == "true":
-                    environment = os.getenv("LOKI_ENVIRONMENT", "unknown")
-                    message = f'<b>ENVIRONNEMENT :</b> <pre language="text">{environment}</pre><b>MODULE:</b> <pre language="text">{request.method} {request.path_info}</pre><b>FONCTIONNALITE :</b> <pre language="text">{request.method} {request.path_info}</pre><b>DETAILS :</b> Internal server error : <pre language="error">{e!s}</pre>'
-                    notify_on_telegram(
-                        message=message,
-                        bot_token=str(os.getenv("TELEGRAM_BOT_TOKEN")),
-                        chat_id=str(os.getenv("TELEGRAM_CHAT_ID")),
-                    )
+                notify_error_async(request.method, request.path_info, e)
                 raise
 
-        # Process the request here (e.g., log it to Loki)
-        start_time = time.time()
+        start_time = time.perf_counter()
         request_id = self._generate_request_id()
+        # Read the body *before* the view: once a view has consumed a
+        # multipart stream, request.body raises RawPostDataException.
+        raw_body = self._read_body(request)
 
-        response = self.get_response(request)
-        request_data = self._extract_request(request)
-        execution_time = time.time() - start_time
+        try:
+            response = self.get_response(request)
+        except Exception as e:
+            notify_error_async(request.method, request.path_info, e)
+            raise
+        execution_time = time.perf_counter() - start_time
 
-        # I now extract the response and build the log entry
-        response_data = self._extract_response(response)
-        log_entry = self._build_log_entry(
-            request_data, response_data, execution_time, request_id=request_id
-        )
-
-        if (
-            os.getenv("ENABLE_TELEGRAM_NOTIFICATION", "false").lower() == "true"
-            and response_data.get("response_status_code", 0) >= 500
-        ):
-            environment = os.getenv("LOKI_ENVIRONMENT", "unknown")
-            message = f'<b>ENVIRONNEMENT :</b> <pre language="text">{environment}</pre><b>MODULE:</b> <pre language="text">{request_data.get("request_method")} {request_data.get("request_complete_path")}</pre><b>FONCTIONNALITE :</b> <pre language="text">{request_data.get("request_method")} {request_data.get("request_complete_path")}</pre><b>DETAILS :</b> Internal server error : <pre language="error">{response_data.get("exception")}</pre>'
-            notify_on_telegram(
-                message=message,
-                bot_token=str(os.getenv("TELEGRAM_BOT_TOKEN")),
-                chat_id=str(os.getenv("TELEGRAM_CHAT_ID")),
+        # Logging must never break the response sent to the client.
+        try:
+            request_data = self._extract_request(request, raw_body)
+            response_data = self._extract_response(response)
+            log_entry = self._build_log_entry(
+                request_data, response_data, execution_time, request_id=request_id
             )
-        self.logger.info(log_entry)
+            if response_data.get("response_status_code", 0) >= 500:
+                notify_error_async(
+                    request.method,
+                    request_data.get("request_complete_path", request.path),
+                    response_data.get("exception") or "HTTP 500",
+                )
+            self.logger.info(log_entry)
+        except Exception as e:  # noqa: BLE001
+            self.console_logger.error(f"loki_middleware: failed to log request: {e!s}")
+
+        try:
+            response["X-API-Request-ID"] = request_id
+        except Exception:  # noqa: BLE001, S110
+            pass
         return response
 
-    def _extract_request(self, request):
+    def _read_body(self, request):
+        content_type = (request.content_type or "").lower()
+        if content_type.startswith("multipart/"):
+            return None
+        try:
+            length = int(request.META.get("CONTENT_LENGTH") or 0)
+        except ValueError:
+            length = 0
+        if length <= 0 or length > max_body_capture_bytes():
+            return None
+        try:
+            return request.body
+        except Exception:  # noqa: BLE001
+            return None
+
+    def _extract_request(self, request, raw_body=None):
         """Extract relevant request data"""
-        request_data = {
+        client_ip = self._get_client_ip(request)
+        location, latlng = self._get_location(client_ip)
+        query = request.META.get("QUERY_STRING", "")
+        complete_path = request.path + (f"?{query}" if query else "")
+        referer = request.META.get("HTTP_REFERER", "unknown")
+        if referer != "unknown":
+            referer = redact_path(referer, self.sensitive_fields)
+        return {
             "request_origin": request.META.get("HTTP_ORIGIN", "unknown"),
-            "request_referer": request.META.get("HTTP_REFERER", "unknown"),
-            "request_location": self._get_location(self._get_client_ip(request))[0],
-            "request_host": request.get_host(),
+            "request_referer": referer,
+            "request_location": location,
+            "request_location_latlng": latlng,
+            "request_host": self._get_host(request),
             "request_content_type": request.content_type,
             "request_method": request.method,
             "request_path": request.path_info,
-            "request_complete_path": request.path
-            + ("?" + request.GET.urlencode() if request.GET else ""),
-            "request_query_string": request.GET.urlencode() if request.GET else None,
-            "request_ip": self._get_client_ip(request),
+            "request_complete_path": redact_path(complete_path, self.sensitive_fields),
+            "request_query_string": redact_path(f"?{query}", self.sensitive_fields)[1:]
+            if query
+            else None,
+            "request_ip": client_ip,
             "request_user_agent": request.META.get("HTTP_USER_AGENT", "unknown"),
-            "request_body": self._parse_request_body(request),
+            "request_body": self._parse_request_body(request, raw_body),
         }
-        # self.console_logger.info(f"Extracted request data: {request_data}")
-        return request_data
+
+    def _get_host(self, request):
+        try:
+            return request.get_host()
+        except Exception:  # noqa: BLE001 - DisallowedHost: don't break logging
+            return request.META.get("HTTP_HOST", "unknown")
 
     def _extract_response(self, response):
-        """Extract relevant response data safely without repeating dictionary structures."""
+        """Extract relevant response data safely."""
         content_type = response.get("Content-Type", "")
-
-        content_length = 0
-        if hasattr(response, "content") and response.content:
-            content_length = len(response.content)
+        streaming = getattr(response, "streaming", False)
+        content_length = 0 if streaming else len(getattr(response, "content", b""))
 
         response_data = {
             "response_status_code": response.status_code,
@@ -131,7 +161,9 @@ class DjangoLokiMiddleware:
             "response_type": self._get_response_type(content_type),
             "response_content_type": content_type,
             "response_content_length": content_length,
-            "response_body": self._parse_response_body(response),
+            "response_body": "<streaming response, not captured>"
+            if streaming
+            else self._parse_response_body(response),
         }
 
         if hasattr(response, "exception"):
@@ -139,66 +171,49 @@ class DjangoLokiMiddleware:
 
         return response_data
 
-    def _parse_request_body(self, request):
-        if request.content_type == "application/json" and request.body:
-            return json.loads(request.body.decode())
-        elif request.content_type == "text/plain" or request.content_type.startswith(
-            "application/x-www-form-urlencoded"
-        ):
-            return request.body.decode()
-        elif request.content_type.startswith("multipart/form-data"):
-            return {k: v for k, v in request.body.decode().split("&")}
-        return None
+    def _parse_request_body(self, request, raw_body=None):
+        content_type = request.content_type or ""
+        if content_type.startswith("multipart/"):
+            return "<multipart body, not logged>"
+        return describe_body(raw_body, content_type)
 
     def _parse_response_body(self, response):
         """Parse the response body based on content type, with error handling"""
         content_type = response.get("Content-Type", "")
-        # uf
-        if content_type.startswith("application/json"):
-            return json.loads(response.content.decode("utf-8"))
-        elif content_type.startswith(("text/plain", "text/html")):
-            return f"<Text content of length {len(response.content)}>"
-        elif content_type.startswith("application/x-www-form-urlencoded"):
-            return response.content.decode("utf-8")
-        elif content_type.startswith("multipart/form-data"):
-            return {k: v for k, v in response.content.decode("utf-8").split("&")}
-        elif "application/octet-stream" in content_type:
-            return f"<Binary data of length {len(response.content)}>"
-        else:
-            return str(response.content)  # Fallback to string representation
+        content = getattr(response, "content", b"")
+        if content_type.startswith(("text/html",)):
+            return f"<Text content of length {len(content)}>"
+        return describe_body(content, content_type)
 
     def _should_not_log(self, path):
-        # Simple check to exclude certain paths from logging
-        for excluded in self.excluded_paths:
-            if path.startswith(excluded):
-                return True
-        return False
+        path = path.rstrip("/")
+        return any(
+            path == excluded or path.startswith(f"{excluded}/")
+            for excluded in self.excluded_paths
+        )
 
     def _generate_request_id(self):
         return str(uuid4())
 
     def _get_client_ip(self, request):
-        x_forwarded_for = request.META.get("HTTP_X_FORWARDED_FOR")
-        if x_forwarded_for:
-            ip = x_forwarded_for.split(",")[0]
-        else:
-            ip = request.META.get("REMOTE_ADDR")
-        return ip
+        def header(name):
+            return request.META.get("HTTP_" + name.upper().replace("-", "_"))
 
-    # @lru_cache(maxsize=1000)
+        return get_client_ip(request.META.get("REMOTE_ADDR"), header)
+
     def _get_location(self, ip_address):
-        """Get location information for a given IP address using geocoder. if env variable LOKI_ENABLE_GEOLOCATION is set to true and API_KEY is provided, otherwise return None."""
-        if os.getenv("LOKI_ENABLE_GEOLOCATION", "false").lower() != "true":
-            return None, None
+        """Locate an IP with the local GeoIP database (LOKI_ENABLE_GEOLOCATION=true).
+
+        Returns (label, [lat, lng]) or (None, None). No network call is made.
+        """
         try:
-            g = ip(ip_address)
-            if g.ok:
-                return f"{g.city}, {g.state}, {g.country}", [g.lat, g.lng]
-        except ValueError as e:
-            self.console_logger.error(
-                f"Error getting location for IP {ip_address}: {e!s}"
-            )
-        return None, None
+            loc = locate(ip_address)
+        except Exception as e:  # noqa: BLE001
+            self.console_logger.error(f"GeoIP lookup failed: {e!s}")
+            return None, None
+        if loc is None:
+            return None, None
+        return loc.label, loc.latlng
 
     def _get_severity(self, status_code):
         if 200 <= status_code < 300:
