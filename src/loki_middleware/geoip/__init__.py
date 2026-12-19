@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import threading
 
+from ..utils.security import env_bool
 from .database import GeoIPDatabase, GeoIPSettings, GeoLocation
 from .updater import GeoIPUpdateError, GeoIPUpdater, update_database
 
@@ -40,21 +41,25 @@ _locator: _Locator | None = None
 _locator_lock = threading.Lock()
 
 
-def get_locator() -> _Locator | None:
-    """Lazily create the process-wide locator (None if geolocation is disabled)."""
+def get_locator(default_enabled: bool = False) -> _Locator | None:
+    """Lazily create the process-wide locator (None if geolocation is disabled).
+
+    ``default_enabled`` is used when LOKI_ENABLE_GEOLOCATION is not set:
+    FastAPI geolocates by default (historical behaviour), Django does not.
+    """
     global _locator
+    if not env_bool("LOKI_ENABLE_GEOLOCATION", default_enabled):
+        return None
     if _locator is None:
-        settings = GeoIPSettings.from_env()
-        if not settings.enabled:
-            return None
+        settings = GeoIPSettings.from_env(default_enabled=default_enabled)
         with _locator_lock:
             if _locator is None:
                 _locator = _Locator(settings)
     return _locator
 
 
-def locate(ip: str | None) -> GeoLocation | None:
-    locator = get_locator()
+def locate(ip: str | None, default_enabled: bool = False) -> GeoLocation | None:
+    locator = get_locator(default_enabled)
     return locator.locate(ip) if locator else None
 
 

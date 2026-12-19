@@ -39,7 +39,7 @@ class GeoIPSettings:
     max_download_mb: int
 
     @classmethod
-    def from_env(cls) -> GeoIPSettings:
+    def from_env(cls, default_enabled: bool = False) -> GeoIPSettings:
         provider = os.getenv("LOKI_GEOIP_PROVIDER", "dbip").strip().lower()
         if provider not in PROVIDERS:
             provider = "dbip"
@@ -48,7 +48,7 @@ class GeoIPSettings:
             edition = "city"
         db_path = os.getenv("LOKI_GEOIP_DB_PATH")
         return cls(
-            enabled=env_bool("LOKI_ENABLE_GEOLOCATION", False),
+            enabled=env_bool("LOKI_ENABLE_GEOLOCATION", default_enabled),
             provider=provider,
             edition=edition,
             db_path=Path(db_path).expanduser()

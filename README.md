@@ -82,31 +82,30 @@ LOKI_SERVICE=backend
 # Optional request host override used by the middleware
 REQUEST_HOST=api.example.com
 
-# Redaction (enabled by default). Common secrets are always masked
-# (password, token, access_token, api_key, authorization, cookie, secret, ...);
-# add your own fields here (case-insensitive, nested dicts/lists included).
-LOKI_REDACT_LOGS=true
-LOKI_SENSITIVE_FIELDS=email,phone
+# Redaction: everything is logged by default. Only the keys you list here
+# are masked (nested dicts and lists included, query strings too).
+LOKI_SENSITIVE_FIELDS=password,token,authorization
 LOKI_MASK_VALUE=********
 
-# Body capture limits
+# Optional body limits (unset = everything is logged, as before)
 LOKI_MAX_BODY_LOG_SIZE=10000          # chars kept in the log for a body
-LOKI_MAX_BODY_CAPTURE_BYTES=1048576   # bodies above this are never buffered
+LOKI_MAX_BODY_CAPTURE_BYTES=1048576   # bodies above this are not buffered
 
-# Client IP: X-Real-IP / X-Forwarded-For are ignored unless you are behind
-# a reverse proxy that overwrites them (otherwise clients can spoof their IP).
-LOKI_TRUST_PROXY_HEADERS=false
-LOKI_TRUSTED_PROXY_COUNT=1            # number of proxies in front of the app
+# Client IP: X-Real-IP, then the first X-Forwarded-For entry (default).
+# Hardening if your app is reachable without a proxy, or behind N proxies:
+LOKI_TRUST_PROXY_HEADERS=true         # false = ignore proxy headers
+LOKI_TRUSTED_PROXY_COUNT=1            # take the address N hops from the right
 ```
 
 ### 🌍 Offline geolocation (local database)
 
-Geolocation is **disabled by default**. When enabled, the middleware reads a
-local [MMDB](https://maxmind.github.io/MaxMind-DB/) database: no HTTP request is
-made per client request, and client IPs never leave your server.
+Geolocation is **enabled by default for FastAPI** (as before) and opt-in for
+Django. It now reads a local [MMDB](https://maxmind.github.io/MaxMind-DB/)
+database: no HTTP request is made per client request, and client IPs never
+leave your server.
 
 ```bash
-LOKI_ENABLE_GEOLOCATION=true
+LOKI_ENABLE_GEOLOCATION=true      # default: true (FastAPI), false (Django)
 LOKI_GEOIP_PROVIDER=dbip          # dbip (default, no account) | maxmind
 LOKI_GEOIP_EDITION=city           # city (~130 MB) | country (~10 MB)
 LOKI_GEOIP_DB_PATH=/var/lib/loki_middleware/dbip-city.mmdb  # default: ~/.cache/loki_middleware/geoip/
@@ -209,8 +208,8 @@ The middleware contains a placeholder for extracting OpenTelemetry trace/span co
 ## 📈 Performance Considerations
 
 - **Geolocation**: local MMDB lookups (microseconds) with an in-process LRU cache — no network call per request
-- **Body size limits**: bodies are truncated to `LOKI_MAX_BODY_LOG_SIZE` chars in logs; multipart uploads and bodies above `LOKI_MAX_BODY_CAPTURE_BYTES` are never buffered
-- **Streaming responses**: server-sent events and responses without `Content-Length` are passed through untouched (not buffered)
+- **Body size limits**: bodies are logged in full by default (non-JSON FastAPI responses are truncated at 1000 chars, as before); set `LOKI_MAX_BODY_LOG_SIZE` / `LOKI_MAX_BODY_CAPTURE_BYTES` to cap them. Multipart uploads are summarised instead of dumped
+- **Streaming responses**: server-sent events are passed through untouched (buffering them blocked the stream)
 - **Client disconnections**: Gracefully handled without errors
 
 ---

@@ -10,10 +10,20 @@ from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.requests import ClientDisconnect
 
 from ..geoip import locate
-from ..utils.bodies import describe_body, is_textual, max_body_capture_bytes
+from ..utils.bodies import (
+    describe_body,
+    exceeds_capture_limit,
+    is_textual,
+    max_body_capture_bytes,
+)
 from ..utils.loggers import LokiLogger
 from ..utils.notifications import notify_error_async
-from ..utils.security import get_client_ip, redact_path, sensitive_fields_from_env
+from ..utils.security import (
+    get_client_ip,
+    max_body_log_size,
+    redact_path,
+    sensitive_fields_from_env,
+)
 
 DEFAULT_EXCLUDE_PATHS = ["/health", "/docs", "/healthcheck", "/metrics"]
 
@@ -22,10 +32,8 @@ class FastapiLokiMiddleware(BaseHTTPMiddleware):
     def __init__(self, app: FastAPI, *, exclude_paths: list | None = None) -> None:
         # Defining the LokiLogger instance
         self.logger = LokiLogger("loki_middleware_logger")
-        # Default paths to exclude from logging (an explicit [] disables exclusion)
-        self.exclude_paths = (
-            list(DEFAULT_EXCLUDE_PATHS) if exclude_paths is None else exclude_paths
-        )
+        # Default paths to exclude from logging
+        self.exclude_paths = exclude_paths or list(DEFAULT_EXCLUDE_PATHS)
         self.sensitive_fields = sensitive_fields_from_env()
         super().__init__(app)
 
@@ -174,14 +182,19 @@ class FastapiLokiMiddleware(BaseHTTPMiddleware):
         """
         content_type = request.headers.get("content-type", "").lower()
         length = request.headers.get("content-length", "")
-        if (
-            content_type.startswith("multipart/")
-            or not length.isdigit()
-            or int(length) > max_body_capture_bytes()
-        ):
-            # Uploads, chunked or oversized bodies are streamed to the endpoint
-            # untouched instead of being buffered in memory just for logging.
+        too_big = max_body_capture_bytes() > 0 and (
+            not length.isdigit() or exceeds_capture_limit(int(length))
+        )
+        if content_type.startswith("multipart/") or too_big:
+            # File uploads (and, if LOKI_MAX_BODY_CAPTURE_BYTES is set, oversized
+            # bodies) are streamed to the endpoint instead of being buffered in
+            # memory just for logging. Multipart bodies are summarised in logs.
             request.state.body = b""
+            request.state.body_summary = (
+                f"<multipart body, {length or 'unknown'} bytes>"
+                if content_type.startswith("multipart/")
+                else f"<body not logged, {length or 'unknown'} bytes>"
+            )
             return
         try:
             # Read the body once and store it
@@ -225,9 +238,12 @@ class FastapiLokiMiddleware(BaseHTTPMiddleware):
         client_ip = get_client_ip(
             request.client.host if request.client else None, request.headers.get
         )
-        location = locate(client_ip)  # local database lookup, no network call
+        # Local database lookup (no network call). Enabled by default for
+        # FastAPI, as before; disable with LOKI_ENABLE_GEOLOCATION=false.
+        location = locate(client_ip, default_enabled=True)
 
         body_bytes = getattr(request.state, "body", b"")
+        body_summary = getattr(request.state, "body_summary", None)
         return {
             "method": request.method,
             "path": path,
@@ -240,7 +256,8 @@ class FastapiLokiMiddleware(BaseHTTPMiddleware):
             "ip": client_ip,
             "location": location.label if location else None,
             "location_latlng": location.latlng if location else None,
-            "body": describe_body(body_bytes, request.headers.get("content-type")),
+            "body": body_summary
+            or describe_body(body_bytes, request.headers.get("content-type")),
         }
 
     async def _log_response(
@@ -272,24 +289,29 @@ class FastapiLokiMiddleware(BaseHTTPMiddleware):
         return response, response_logging
 
     async def _capture_response_body(self, response: Response) -> object:
-        """Capture the response body for logging, without buffering streams.
+        """Capture the response body for logging (same behaviour as before:
+        JSON is parsed, other text is truncated to 1000 chars by default).
 
-        Server-sent events, binary payloads, bodies without a Content-Length
-        (real streaming) or larger than LOKI_MAX_BODY_CAPTURE_BYTES are left
-        untouched so the middleware never holds them in memory.
+        Server-sent events are never buffered (buffering an endless stream
+        blocked it); binary payloads are summarised; with
+        LOKI_MAX_BODY_CAPTURE_BYTES set, bigger bodies are not buffered.
         """
         content_type = response.headers.get("content-type", "")
         length = response.headers.get("content-length")
+        text_limit = max_body_log_size() if max_body_log_size() > 0 else 1000
 
         if hasattr(response, "body_iterator"):
             if content_type.startswith("text/event-stream"):
                 return "<streaming response, not captured>"
-            if length is None or not length.isdigit():
+            if length is not None and length.isdigit():
+                if exceeds_capture_limit(int(length)):
+                    return f"<body not logged, {length} bytes>"
+                if content_type and not is_textual(content_type):
+                    return (
+                        f"<binary body ({content_type.split(';')[0]}), {length} bytes>"
+                    )
+            elif max_body_capture_bytes() > 0:
                 return "<streaming response, not captured>"
-            if int(length) > max_body_capture_bytes():
-                return f"<body not logged, {length} bytes>"
-            if not is_textual(content_type):
-                return f"<binary body ({content_type.split(';')[0]}), {length} bytes>"
 
             chunks: list[bytes] = []
             async for chunk in response.body_iterator:
@@ -302,11 +324,11 @@ class FastapiLokiMiddleware(BaseHTTPMiddleware):
                     yield chunk
 
             response.body_iterator = replay()
-            return describe_body(b"".join(chunks), content_type)
+            return describe_body(b"".join(chunks), content_type, text_limit)
 
         body = getattr(response, "body", None)
         if isinstance(body, bytes | bytearray | memoryview):
-            return describe_body(bytes(body), content_type)
+            return describe_body(bytes(body), content_type, text_limit)
         return None
 
     async def _execute_request(

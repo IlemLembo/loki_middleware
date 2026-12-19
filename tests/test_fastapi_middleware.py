@@ -128,8 +128,8 @@ def full_app() -> FastAPI:
     return app
 
 
-def test_spoofed_forwarded_for_is_ignored(full_app, caplog, monkeypatch):
-    monkeypatch.delenv("LOKI_TRUST_PROXY_HEADERS", raising=False)
+def test_proxy_headers_can_be_ignored(full_app, caplog, monkeypatch):
+    monkeypatch.setenv("LOKI_TRUST_PROXY_HEADERS", "false")
     with caplog.at_level(logging.INFO):
         TestClient(full_app).post(
             "/login", json={}, headers={"X-Forwarded-For": "6.6.6.6"}
@@ -137,7 +137,17 @@ def test_spoofed_forwarded_for_is_ignored(full_app, caplog, monkeypatch):
     assert _last_log(caplog)["request_ip"] != "6.6.6.6"
 
 
-def test_sensitive_data_is_redacted(full_app, caplog):
+def test_everything_logged_by_default(full_app, caplog, monkeypatch):
+    monkeypatch.delenv("LOKI_SENSITIVE_FIELDS", raising=False)
+    with caplog.at_level(logging.INFO):
+        TestClient(full_app).post("/login", json={"username": "bob", "password": "p"})
+    log = _last_log(caplog)
+    assert log["request_body"] == {"username": "bob", "password": "p"}
+    assert log["response_body"]["access_token"] == "abc"
+
+
+def test_user_keys_are_redacted(full_app, caplog, monkeypatch):
+    monkeypatch.setenv("LOKI_SENSITIVE_FIELDS", "password,api_key,access_token")
     with caplog.at_level(logging.INFO):
         r = TestClient(full_app).post(
             "/login?api_key=XYZ", json={"username": "bob", "password": "hunter2"}
@@ -164,8 +174,10 @@ def test_geolocation_uses_local_database(full_app, caplog, monkeypatch, tmp_path
     geoip.reset_locator()
     monkeypatch.setenv("LOKI_ENABLE_GEOLOCATION", "true")
     monkeypatch.setenv("LOKI_GEOIP_AUTO_UPDATE", "false")
+    monkeypatch.delenv(
+        "LOKI_ENABLE_GEOLOCATION", raising=False
+    )  # enabled by default for FastAPI
     monkeypatch.setenv("LOKI_GEOIP_DB_PATH", str(build_mmdb(tmp_path / "g.mmdb")))
-    monkeypatch.setenv("LOKI_TRUST_PROXY_HEADERS", "true")
     try:
         with caplog.at_level(logging.INFO):
             TestClient(full_app).post(

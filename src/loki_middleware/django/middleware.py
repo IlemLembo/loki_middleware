@@ -3,7 +3,7 @@ import time
 from uuid import uuid4
 
 from ..geoip import locate
-from ..utils.bodies import describe_body, max_body_capture_bytes
+from ..utils.bodies import describe_body, exceeds_capture_limit
 from ..utils.loggers import ConsoleLogger, LokiLogger
 from ..utils.notifications import notify_error_async
 from ..utils.security import get_client_ip, redact_path, sensitive_fields_from_env
@@ -50,10 +50,11 @@ class DjangoLokiMiddleware:
 
         # Paths to exclude from logging (e.g., health checks, static files)
         ## To control later with settings or environment variables
+        # Empty entries are skipped: "" would match (and silence) every path.
         self.excluded_paths = [
-            p.strip().rstrip("/")
+            p.strip()
             for p in os.getenv("LOKI_EXCLUDED_PATHS", "/health,/static").split(",")
-            if p.strip().rstrip("/")
+            if p.strip()
         ]
         self.sensitive_fields = sensitive_fields_from_env()
 
@@ -109,7 +110,7 @@ class DjangoLokiMiddleware:
             length = int(request.META.get("CONTENT_LENGTH") or 0)
         except ValueError:
             length = 0
-        if length <= 0 or length > max_body_capture_bytes():
+        if length <= 0 or exceeds_capture_limit(length):
             return None
         try:
             return request.body
@@ -181,16 +182,13 @@ class DjangoLokiMiddleware:
         """Parse the response body based on content type, with error handling"""
         content_type = response.get("Content-Type", "")
         content = getattr(response, "content", b"")
-        if content_type.startswith(("text/html",)):
+        if content_type.startswith(("text/plain", "text/html")):
             return f"<Text content of length {len(content)}>"
         return describe_body(content, content_type)
 
     def _should_not_log(self, path):
-        path = path.rstrip("/")
-        return any(
-            path == excluded or path.startswith(f"{excluded}/")
-            for excluded in self.excluded_paths
-        )
+        # Simple prefix check to exclude certain paths from logging
+        return any(path.startswith(excluded) for excluded in self.excluded_paths)
 
     def _generate_request_id(self):
         return str(uuid4())

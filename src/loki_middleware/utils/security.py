@@ -1,51 +1,24 @@
 """Security helpers shared by the FastAPI and Django middlewares.
 
-- Client IP resolution that does not blindly trust spoofable proxy headers.
-- Recursive, case-insensitive redaction of sensitive fields (dicts, lists,
-  query strings).
-- Truncation of large payloads before they are shipped to Loki.
+- Client IP resolution with validated proxy headers.
+- Redaction of the fields *the user* lists in ``LOKI_SENSITIVE_FIELDS``
+  (nothing is redacted by default), based on dict-field-redacter.
+- Optional truncation of large payloads (disabled by default).
 """
 
 from __future__ import annotations
 
+import copy
 import ipaddress
 import os
-from collections.abc import Callable, Iterable
+from collections.abc import Callable
 from typing import Any
 from urllib.parse import parse_qsl, urlencode
 
-DEFAULT_SENSITIVE_FIELDS: frozenset[str] = frozenset(
-    {
-        "password",
-        "passwd",
-        "pwd",
-        "secret",
-        "client_secret",
-        "token",
-        "access_token",
-        "refresh_token",
-        "id_token",
-        "api_key",
-        "apikey",
-        "x-api-key",
-        "authorization",
-        "cookie",
-        "set-cookie",
-        "session",
-        "sessionid",
-        "csrftoken",
-        "csrfmiddlewaretoken",
-        "private_key",
-        "credit_card",
-        "card_number",
-        "cvv",
-        "otp",
-        "pin",
-    }
-)
+from dict_field_redacter import DictFieldRedacter
 
 DEFAULT_MASK = "****************"
-DEFAULT_MAX_BODY_LOG_SIZE = 10_000
+DEFAULT_MAX_BODY_LOG_SIZE = -1  # unlimited: everything is logged by default
 
 
 def env_bool(name: str, default: bool = False) -> bool:
@@ -88,23 +61,28 @@ def get_client_ip(
 ) -> str | None:
     """Return the client IP address.
 
-    Proxy headers (``X-Real-IP`` / ``X-Forwarded-For``) can be forged by any
-    client, so they are only honoured when ``LOKI_TRUST_PROXY_HEADERS=true``
-    (i.e. the application really runs behind a reverse proxy that overwrites
-    them). ``LOKI_TRUSTED_PROXY_COUNT`` (default 1) is the number of proxies in
-    front of the app: the address is taken that many entries from the *right*
-    of ``X-Forwarded-For``, which is the part a client cannot forge.
+    Default behaviour (unchanged): ``X-Real-IP`` first, then the first entry
+    of ``X-Forwarded-For``, then the socket address. Values are now validated,
+    so a malformed header can no longer end up in the logs.
+
+    Optional hardening:
+    - ``LOKI_TRUST_PROXY_HEADERS=false``: ignore proxy headers entirely (use
+      it when the app is exposed directly, as clients can forge them).
+    - ``LOKI_TRUSTED_PROXY_COUNT=N``: number of proxies in front of the app;
+      the address is then taken N entries from the *right* of
+      ``X-Forwarded-For``, the part a client cannot forge.
     """
-    if env_bool("LOKI_TRUST_PROXY_HEADERS"):
+    if env_bool("LOKI_TRUST_PROXY_HEADERS", True):
         real_ip = _valid_ip(get_header("x-real-ip"))
         if real_ip:
             return real_ip
         forwarded = get_header("x-forwarded-for")
         if forwarded:
             hops = [h for h in (p.strip() for p in forwarded.split(",")) if h]
-            count = max(env_int("LOKI_TRUSTED_PROXY_COUNT", 1), 1)
+            count = env_int("LOKI_TRUSTED_PROXY_COUNT", 0)
             if hops:
-                ip = _valid_ip(hops[-min(count, len(hops))])
+                hop = hops[-min(count, len(hops))] if count > 0 else hops[0]
+                ip = _valid_ip(hop)
                 if ip:
                     return ip
     return _valid_ip(remote_addr) or remote_addr
@@ -115,46 +93,50 @@ def get_client_ip(
 # ---------------------------------------------------------------------------
 
 
-def sensitive_fields_from_env() -> frozenset[str]:
-    """Defaults + ``LOKI_SENSITIVE_FIELDS`` (comma-separated), lower-cased."""
-    extra = {
-        f.strip().lower()
+def sensitive_fields_from_env() -> list[str]:
+    """Fields listed by the user in ``LOKI_SENSITIVE_FIELDS`` (comma-separated).
+
+    Nothing is redacted unless the user provides keys.
+    """
+    return [
+        f.strip()
         for f in os.getenv("LOKI_SENSITIVE_FIELDS", "").split(",")
         if f.strip()
-    }
-    return DEFAULT_SENSITIVE_FIELDS | extra
+    ]
 
 
-def _is_sensitive(key: Any, fields: Iterable[str]) -> bool:
-    return isinstance(key, str) and key.strip().lower() in fields
+def redact(data: Any, fields: list[str], mask: str = DEFAULT_MASK) -> Any:
+    """Mask the user's sensitive keys with dict-field-redacter.
+
+    Works on a copy (the original payload is never modified) and also walks
+    into lists, e.g. a JSON body that is an array of objects.
+    """
+    if not fields:
+        return data
+    data = copy.deepcopy(data)
+    redacter = DictFieldRedacter(fields, maskWith=mask)
+
+    def walk(value: Any) -> Any:
+        if isinstance(value, dict):
+            value = redacter.sanitize(value)
+            return {k: walk(v) for k, v in value.items()}
+        if isinstance(value, list):
+            return [walk(v) for v in value]
+        return value
+
+    return walk(data)
 
 
-def redact(data: Any, fields: frozenset[str], mask: str = DEFAULT_MASK) -> Any:
-    """Return a copy of ``data`` with sensitive keys masked (recursive)."""
-    if isinstance(data, dict):
-        return {
-            k: (mask if _is_sensitive(k, fields) else redact(v, fields, mask))
-            for k, v in data.items()
-        }
-    if isinstance(data, list | tuple):
-        return [redact(v, fields, mask) for v in data]
-    return data
-
-
-def redact_query_string(
-    query: str, fields: frozenset[str], mask: str = DEFAULT_MASK
-) -> str:
-    if not query:
+def redact_query_string(query: str, fields: list[str], mask: str = DEFAULT_MASK) -> str:
+    if not query or not fields:
         return query
     pairs = parse_qsl(query, keep_blank_values=True)
-    return urlencode(
-        [(k, mask if _is_sensitive(k, fields) else v) for k, v in pairs], safe="*"
-    )
+    return urlencode([(k, mask if k in fields else v) for k, v in pairs], safe="*")
 
 
-def redact_path(path: str, fields: frozenset[str], mask: str = DEFAULT_MASK) -> str:
+def redact_path(path: str, fields: list[str], mask: str = DEFAULT_MASK) -> str:
     """Mask sensitive query parameters in ``/path?token=...``."""
-    if "?" not in path:
+    if "?" not in path or not fields:
         return path
     base, query = path.split("?", 1)
     return f"{base}?{redact_query_string(query, fields, mask)}"
@@ -170,7 +152,8 @@ def max_body_log_size() -> int:
 
 
 def truncate(text: str, limit: int | None = None) -> str:
+    """Truncate ``text`` to ``limit`` chars; a limit <= 0 means unlimited."""
     limit = max_body_log_size() if limit is None else limit
-    if limit >= 0 and len(text) > limit:
+    if limit > 0 and len(text) > limit:
         return f"{text[:limit]}... <truncated, {len(text)} chars total>"
     return text

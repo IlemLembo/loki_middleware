@@ -19,62 +19,65 @@ def headers(**values):
 
 
 class TestClientIp:
-    def test_proxy_headers_ignored_by_default(self, monkeypatch):
+    def test_default_keeps_historical_behaviour(self, monkeypatch):
         monkeypatch.delenv("LOKI_TRUST_PROXY_HEADERS", raising=False)
+        monkeypatch.delenv("LOKI_TRUSTED_PROXY_COUNT", raising=False)
+        assert get_client_ip("10.0.0.1", headers(x_real_ip="5.6.7.8")) == "5.6.7.8"
+        h = headers(x_forwarded_for="1.2.3.4, 9.9.9.9")
+        assert get_client_ip("10.0.0.1", h) == "1.2.3.4"  # first entry, as before
+        assert get_client_ip("10.0.0.1", headers()) == "10.0.0.1"
+
+    def test_proxy_headers_can_be_disabled(self, monkeypatch):
+        monkeypatch.setenv("LOKI_TRUST_PROXY_HEADERS", "false")
         h = headers(x_forwarded_for="1.2.3.4", x_real_ip="5.6.7.8")
         assert get_client_ip("10.0.0.1", h) == "10.0.0.1"
 
-    def test_x_real_ip_when_trusted(self, monkeypatch):
-        monkeypatch.setenv("LOKI_TRUST_PROXY_HEADERS", "true")
-        assert get_client_ip("10.0.0.1", headers(x_real_ip="5.6.7.8")) == "5.6.7.8"
-
-    def test_forwarded_for_uses_rightmost_hop(self, monkeypatch):
-        monkeypatch.setenv("LOKI_TRUST_PROXY_HEADERS", "true")
-        # The client forged "6.6.6.6"; the proxy appended the real address.
+    def test_trusted_proxy_count_uses_rightmost_hops(self, monkeypatch):
+        monkeypatch.setenv("LOKI_TRUSTED_PROXY_COUNT", "1")
         h = headers(x_forwarded_for="6.6.6.6, 9.9.9.9")
         assert get_client_ip("10.0.0.1", h) == "9.9.9.9"
         monkeypatch.setenv("LOKI_TRUSTED_PROXY_COUNT", "2")
         assert get_client_ip("10.0.0.1", h) == "6.6.6.6"
 
     def test_garbage_header_falls_back(self, monkeypatch):
-        monkeypatch.setenv("LOKI_TRUST_PROXY_HEADERS", "true")
         h = headers(x_real_ip="<script>", x_forwarded_for="not-an-ip")
         assert get_client_ip("10.0.0.1", h) == "10.0.0.1"
 
 
-def test_redact_nested_lists_and_case():
+def test_nothing_redacted_without_user_keys(monkeypatch):
+    monkeypatch.delenv("LOKI_SENSITIVE_FIELDS", raising=False)
+    fields = sensitive_fields_from_env()
+    assert fields == []
+    data = {"password": "x", "token": "t"}
+    assert redact(data, fields) == data
+    assert redact_path("/a?token=abc", fields) == "/a?token=abc"
+
+
+def test_redact_user_keys_nested_and_lists(monkeypatch):
+    monkeypatch.setenv("LOKI_SENSITIVE_FIELDS", "password, token")
     fields = sensitive_fields_from_env()
     data = {
-        "Password": "x",
-        "user": {"name": "a", "Token": "t", "tags": ["ok"]},
-        "items": [{"api_key": "k", "v": 1}],
-        "secret": {"nested": "whole value masked"},
+        "password": "x",
+        "user": {"name": "a", "token": "t"},
+        "items": [{"password": "p", "v": 1}],
     }
     out = redact(data, fields, "***")
     assert out == {
-        "Password": "***",
-        "user": {"name": "a", "Token": "***", "tags": ["ok"]},
-        "items": [{"api_key": "***", "v": 1}],
-        "secret": "***",
+        "password": "***",
+        "user": {"name": "a", "token": "***"},
+        "items": [{"password": "***", "v": 1}],
     }
-    assert data["Password"] == "x"  # original untouched
+    assert data["password"] == "x"  # original untouched
 
 
-def test_custom_sensitive_fields(monkeypatch):
-    monkeypatch.setenv("LOKI_SENSITIVE_FIELDS", "Email, phone")
-    fields = sensitive_fields_from_env()
-    assert {"email", "phone", "password"} <= fields
-
-
-def test_redact_path():
-    fields = sensitive_fields_from_env()
-    assert redact_path("/a?token=abc&page=2", fields, "***") == "/a?token=***&page=2"
-    assert redact_path("/a", fields) == "/a"
+def test_redact_path_with_user_keys():
+    assert redact_path("/a?token=abc&page=2", ["token"], "***") == "/a?token=***&page=2"
 
 
 def test_truncate():
     assert truncate("abcdef", 3).startswith("abc... <truncated")
     assert truncate("abc", 3) == "abc"
+    assert truncate("x" * 50_000) == "x" * 50_000  # unlimited by default
 
 
 def test_describe_body_safe_formats():
@@ -91,8 +94,14 @@ def test_describe_body_safe_formats():
     assert describe_body(b"", "application/json") is None
 
 
+def test_large_bodies_fully_logged_by_default():
+    body = b'{"data": "' + b"x" * 100_000 + b'"}'
+    assert describe_body(body, "application/json") == {"data": "x" * 100_000}
+
+
 def test_large_json_is_redacted_before_truncation(monkeypatch):
     monkeypatch.setenv("LOKI_MAX_BODY_LOG_SIZE", "50")
+    monkeypatch.setenv("LOKI_SENSITIVE_FIELDS", "password")
     body = b'{"password": "hunter2", "data": "' + b"x" * 200 + b'"}'
     out = describe_body(body, "application/json")
     assert isinstance(out, str) and "hunter2" not in out and "truncated" in out
@@ -100,6 +109,7 @@ def test_large_json_is_redacted_before_truncation(monkeypatch):
 
 @pytest.fixture
 def logger(monkeypatch):
+    monkeypatch.setenv("LOKI_SENSITIVE_FIELDS", "password")
     monkeypatch.setattr(LokiLogger, "check_health", lambda self: False)
     return LokiLogger("test_security_logger")
 

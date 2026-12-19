@@ -108,7 +108,10 @@ class LokiLogger:
         # self.logger.addHandler(self.console_handler)
 
     def redact_sensitive_info(self, message: Any) -> Any:
-        """Mask sensitive fields (recursively, case-insensitive) in a dict or JSON string."""
+        """Mask the keys listed in LOKI_SENSITIVE_FIELDS (dict or JSON string).
+
+        Nothing is masked when the user provides no keys.
+        """
         if isinstance(message, dict | list):
             data = message
         else:
