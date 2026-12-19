@@ -80,6 +80,9 @@ env = [
 name = "cz_conventional_commits"
 tag_format = "v$version"
 version_scheme = "semver"
-version_provider = "pep621"
+# The released version is the latest git tag (vX.Y.Z). `main` is protected
+# (changes via PR only), so CI pushes only the tag and writes the version into
+# pyproject.toml at build time; the `version` above is not updated on main.
+version_provider = "scm"
 update_changelog_on_bump = false
 major_version_zero = true

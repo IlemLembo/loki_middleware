@@ -67,6 +67,9 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: write
+    outputs:
+      tag: ${{ steps.bump.outputs.tag }}
+      version: ${{ steps.bump.outputs.version }}
 
     steps:
       - name: Checkout repository with full history & tags
@@ -77,26 +80,43 @@ jobs:
 
       - uses: astral-sh/setup-uv@v7
 
-      - name: Create Bump and Push Tag
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      - name: Compute next version and push its tag
+        id: bump
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
-          
-          # Ajout du flag --files-only ou bypass du changelog si aucun tag n'est trouvé
-          uvx --from commitizen cz bump --yes --allow-no-commit
-          
-          # Pousse les commits de bump ET les tags créés
-          git push origin main --follow-tags
+
+          # Current version = latest vX.Y.Z tag (version_provider = "scm");
+          # commitizen computes the next one from the conventional commits.
+          CURRENT="$(uvx --from commitizen cz version --project)"
+          VERSION="$(uvx --from commitizen cz bump --get-next --allow-no-commit)"
+          TAG="v${VERSION}"
+          if git rev-parse -q --verify "refs/tags/${TAG}" >/dev/null; then
+            echo "::error::Tag ${TAG} already exists"; exit 1
+          fi
+
+          # `main` is protected (changes through pull requests only): nothing is
+          # pushed to it. The tag is set on the current main commit, so the next
+          # release starts from it; the version is written into pyproject.toml
+          # at build time (deploy job).
+          git tag -a "${TAG}" -m "bump: version ${CURRENT} → ${VERSION}"
+          git push origin "refs/tags/${TAG}"
+
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "Released ${TAG}" >> "$GITHUB_STEP_SUMMARY"
 
   # ==========================================
-  # JOB 3 : Build & Publish (Uniquement lors du Push d'un TAG v*)
+  # JOB 3 : Build & Publish (from the tag created by the release job,
+  # or from a vX.Y.Z tag pushed manually)
   # ==========================================
   deploy:
     name: Build & Publish to PyPI
     needs: [test, release]
-    if: github.ref == 'refs/heads/main' && github.event_name == 'push'
+    if: >-
+      always() && needs.test.result == 'success' &&
+      ((needs.release.result == 'success' && needs.release.outputs.tag != '') ||
+       startsWith(github.ref, 'refs/tags/v'))
     runs-on: ubuntu-latest
 
     permissions:
@@ -110,12 +130,31 @@ jobs:
     steps:
       - name: Checkout tag version
         uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.release.outputs.tag || github.ref }}
 
       - name: Set up Astral uv
         uses: astral-sh/setup-uv@v7
 
+      - name: Set the package version from the tag
+        env:
+          TAG: ${{ needs.release.outputs.tag || github.ref_name }}
+        run: |
+          VERSION="${TAG#v}"
+          sed -i -E "s/^version = \".*\"/version = \"${VERSION}\"/" pyproject.toml
+          grep -n "^version = " pyproject.toml
+
       - name: Build package
         run: uv build
+
+      - name: Check the built version matches the tag
+        env:
+          TAG: ${{ needs.release.outputs.tag || github.ref_name }}
+        run: |
+          VERSION="${TAG#v}"
+          ls dist/
+          test -f "dist/loki_middleware-${VERSION}-py3-none-any.whl" \
+            || { echo "::error::Built package does not match ${TAG}"; exit 1; }
 
       - name: Publish package to PyPI
         uses: pypa/gh-action-pypi-publish@release/v1
