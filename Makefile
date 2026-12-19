@@ -34,11 +34,14 @@ clean: ## Remove build artifacts and cache folders
 	uv clean
 	python -c "import shutil, glob, os; [shutil.rmtree(p, ignore_errors=True) for p in glob.glob('dist') + glob.glob('*.egg-info') + glob.glob('.pytest_cache') + glob.glob('.ruff_cache') + glob.glob('.mypy_cache') + glob.glob('.coverage') + glob.glob('htmlcov')]"
 
-bump: check ## Run all CI checks, auto-increment version and update changelog
-	uv run cz bump
+bump: ## Show the next version computed from the commits since the last vX.Y.Z tag
+	uv run cz bump --get-next --allow-no-commit
 
-release: bump ## Run bump and push commits and tags to trigger PyPI release via GitHub Actions
-	git push origin main --tags
+release: check ## Tag the current commit with the next version and push the tag (CI publishes it to PyPI)
+	@VERSION=$$(uv run cz bump --get-next --allow-no-commit) && \
+	git tag -a "v$$VERSION" -m "bump: version $$(uv run cz version --project) → $$VERSION" && \
+	git push origin "v$$VERSION" && \
+	echo "🚀 v$$VERSION pushed: the CI/CD pipeline will publish it to PyPI"
 
 # .PHONY: set-version reset-tag help
 
