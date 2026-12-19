@@ -69,6 +69,61 @@ MIDDLEWARE = [
     "loki_middleware.django.middleware.DjangoLokiMiddleware",
 ]
 ```
+## 🧾 Business events (transactions, payments, audits...)
+
+The middleware logs every HTTP request. To log your **own business events**
+with **custom Loki labels** (for instance a `transaction` label whose values
+are `bank`, `mobile_money`, `internal`...), use `LokiEventLogger` or the
+`send_log` helper.
+
+```python
+from loki_middleware import LokiEventLogger, send_log
+
+# One logger per kind of event, created once (e.g. at module level)
+transactions = LokiEventLogger("transactions")
+
+transactions.info(
+    {"sender_account_id": 12, "receiver_account_id": 34, "amount": 5000, "currency": "XOF"},
+    transaction="mobile_money",        # -> Loki label transaction="mobile_money"
+)
+transactions.error(
+    {"sender_account_id": 12, "reason": "insufficient funds"},
+    transaction="bank",
+    env="DEV",                         # -> overrides the environment label
+)
+
+# Static labels set once, child loggers with bind()
+mobile_money = LokiEventLogger("transactions", labels={"transaction": "mobile_money"})
+mobile_money.bind(operator="mtn").info({"amount": 1000})
+
+# One-shot helper
+send_log({"sender_account_id": 12}, transaction="internal", env="DEV", level="warning")
+```
+
+In Grafana, `transaction` then appears in the label list, next to
+`service`, `environment`, `application`...:
+
+```logql
+{transaction="mobile_money", environment="DEV"} | json | amount > 1000
+```
+
+- **Link with the HTTP request**: inside a request handled by the FastAPI or
+  Django middleware, the event automatically contains the `request_id` of that
+  request (same value as the `X-API-Request-ID` header and the request log).
+  `get_request_id()` returns it.
+- **Redaction**: keys listed in `LOKI_SENSITIVE_FIELDS` are masked, as in the
+  middleware.
+- **Never raises**: if Loki is down, the event is dropped and an error is
+  printed in the console; your transaction is not affected.
+- **Levels**: `debug`, `info`, `warning`, `error`, `critical` (Loki label `severity`).
+- **Label rules**: letters, digits and `_`, not starting with a digit;
+  `severity` and `logger` are reserved.
+
+> ⚠️ **Keep labels low-cardinality.** Loki creates one stream per distinct
+> combination of labels: use them for a few possible values (transaction type,
+> channel, operator, status). Account ids, amounts, references... go in the
+> message, never in labels.
+
 ## ⚙️ Configuration for both FastAPI and Django
 
 ### Environment Variables
