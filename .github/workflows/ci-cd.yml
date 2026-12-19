@@ -15,10 +15,18 @@ jobs:
   # JOB 1 : Tests & Linting
   # ==========================================
   test:
-    name: Run Pytests & Linting
+    name: Run Pytests & Linting (Python ${{ matrix.python-version }})
     runs-on: ubuntu-latest
     permissions:
       contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        # Every Python version supported by the package (requires-python >= 3.11)
+        python-version: ["3.11", "3.12", "3.13"]
+    env:
+      # uv would otherwise follow .python-version (3.13)
+      UV_PYTHON: ${{ matrix.python-version }}
 
     steps:
       - name: Checkout repository
@@ -43,10 +51,13 @@ jobs:
       - name: Set up Python
         uses: actions/setup-python@v7
         with:
-          python-version: "3.13"
+          python-version: ${{ matrix.python-version }}
 
       - name: Install dependencies
         run: uv sync --all-extras --dev
+
+      - name: Check the Python version used
+        run: uv run python --version
 
       - name: Run Ruff (Linter)
         run: uv run ruff check .
