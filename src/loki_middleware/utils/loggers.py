@@ -96,10 +96,10 @@ class LokiLogger:
         self.mask_value = os.getenv("LOKI_MASK_VALUE", DEFAULT_MASK)
 
         # Controler la santé de Loki avant d'ajouter le handler
-        if loki_handler in self.logger.handlers:
-            pass
-        elif self.check_health():
-            self.logger.addHandler(loki_handler)
+        if self.check_health():
+            # Avoid attaching the same handler twice (duplicate logs in Loki)
+            if loki_handler not in self.logger.handlers:
+                self.logger.addHandler(loki_handler)
         else:
             self.console_logger.warning(
                 f"⚠️  {Fore.YELLOW}Le handler Loki n'a pas été ajouté en raison de problèmes de santé. Les logs ne seront pas envoyés à Loki.{Fore.RESET}"

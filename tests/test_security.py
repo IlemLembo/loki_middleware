@@ -121,3 +121,17 @@ def test_logger_redacts_json_string(logger):
 
 def test_logger_keeps_plain_text(logger):
     assert logger.redact_sensitive_info("hello") == "hello"
+
+
+def test_health_checked_each_time_but_handler_added_once(monkeypatch):
+    from loki_middleware.utils.handlers import loki_handler
+
+    calls = []
+    monkeypatch.setattr(
+        LokiLogger, "check_health", lambda self: calls.append(1) or True
+    )
+    first = LokiLogger("test_single_handler")
+    LokiLogger("test_single_handler")
+    assert len(calls) == 2
+    assert first.logger.handlers.count(loki_handler) == 1
+    first.logger.removeHandler(loki_handler)
