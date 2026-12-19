@@ -5,11 +5,27 @@ from collections.abc import Callable
 from uuid import uuid4
 
 from fastapi import FastAPI, Request, Response
-from geocoder import ip
+from fastapi.responses import JSONResponse
 from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.requests import ClientDisconnect
 
+from ..geoip import locate
+from ..utils.bodies import (
+    describe_body,
+    exceeds_capture_limit,
+    is_textual,
+    max_body_capture_bytes,
+)
 from ..utils.loggers import LokiLogger
+from ..utils.notifications import notify_error_async
+from ..utils.security import (
+    get_client_ip,
+    redact_path,
+    sensitive_fields_from_env,
+    text_response_log_size,
+)
+
+DEFAULT_EXCLUDE_PATHS = ["/health", "/docs", "/healthcheck", "/metrics"]
 
 
 class FastapiLokiMiddleware(BaseHTTPMiddleware):
@@ -17,12 +33,8 @@ class FastapiLokiMiddleware(BaseHTTPMiddleware):
         # Defining the LokiLogger instance
         self.logger = LokiLogger("loki_middleware_logger")
         # Default paths to exclude from logging
-        self.exclude_paths = exclude_paths or [
-            "/health",
-            "/docs",
-            "/healthcheck",
-            "/metrics",
-        ]
+        self.exclude_paths = exclude_paths or list(DEFAULT_EXCLUDE_PATHS)
+        self.sensitive_fields = sensitive_fields_from_env()
         super().__init__(app)
 
     async def dispatch(self, request: Request, call_next: Callable) -> Response:
@@ -168,6 +180,22 @@ class FastapiLokiMiddleware(BaseHTTPMiddleware):
         Arguments:
         - request: Request
         """
+        content_type = request.headers.get("content-type", "").lower()
+        length = request.headers.get("content-length", "")
+        too_big = max_body_capture_bytes() > 0 and (
+            not length.isdigit() or exceeds_capture_limit(int(length))
+        )
+        if content_type.startswith("multipart/") or too_big:
+            # File uploads (and, if LOKI_MAX_BODY_CAPTURE_BYTES is set, oversized
+            # bodies) are streamed to the endpoint instead of being buffered in
+            # memory just for logging. Multipart bodies are summarised in logs.
+            request.state.body = b""
+            request.state.body_summary = (
+                f"<multipart body, {length or 'unknown'} bytes>"
+                if content_type.startswith("multipart/")
+                else f"<body not logged, {length or 'unknown'} bytes>"
+            )
+            return
         try:
             # Read the body once and store it
             body = await request.body()
@@ -175,12 +203,9 @@ class FastapiLokiMiddleware(BaseHTTPMiddleware):
             # Store the body in request state for later use
             request.state.body = body
 
-            # Create a new receive function that returns the stored body
-            async def receive():
-                return {"type": "http.request", "body": body, "more_body": False}
-
-            # Replace the request's receive function
-            request._receive = receive
+            # No need to patch request._receive: BaseHTTPMiddleware's cached
+            # request replays the body to the endpoint and still forwards
+            # client disconnects (needed for streaming responses).
         except ClientDisconnect:
             # In case of any error, log it and proceed without body logging
             self.logger.error(
@@ -195,78 +220,45 @@ class FastapiLokiMiddleware(BaseHTTPMiddleware):
             - request: Request
 
         Returns:
-            dict: Dictionary containing method, path, ip, and body of the request, origin, user-agent
+            dict: method, path, ip, location, body, origin, user-agent...
         """
         path = request.url.path
-        if request.query_params:
-            path += f"?{request.query_params}"
+        if request.url.query:
+            path += f"?{request.url.query}"
+        # Never ship tokens passed in the query string (?token=..., ?api_key=...)
+        path = redact_path(path, self.sensitive_fields)
 
         origin = request.headers.get("origin", "unknown")
         referer = request.headers.get("referer", "unknown")
-        xFrontend_IP = request.headers.get("x-frontend-real-ip", "unknown")
-
+        if referer != "unknown":
+            referer = redact_path(referer, self.sensitive_fields)
+        x_frontend_ip = request.headers.get("x-frontend-real-ip", "unknown")
         user_agent = request.headers.get("user-agent", "unknown")
 
-        location = ip(
-            request.headers.get(
-                "x-real-ip", request.headers.get("x-forwarded-for", request.client.host)
-            )
+        client_ip = get_client_ip(
+            request.client.host if request.client else None, request.headers.get
         )
-        request_logging = {
+        # Local database lookup (no network call). Enabled by default for
+        # FastAPI, as before; disable with LOKI_ENABLE_GEOLOCATION=false.
+        location = locate(client_ip, default_enabled=True)
+
+        body_bytes = getattr(request.state, "body", b"")
+        body_summary = getattr(request.state, "body_summary", None)
+        return {
             "method": request.method,
             "path": path,
             "origin": origin,
             "referer": referer,
             "user_agent": user_agent,
-            "x_frontend_real_ip": xFrontend_IP
+            "x_frontend_real_ip": x_frontend_ip
             if origin != "unknown"
             else "same as request_ip",
-            # "ip": request.client.host,
-            "ip": request.headers.get(
-                "x-real-ip", request.headers.get("x-forwarded-for", request.client.host)
-            ),
-            "location": f"{location.city}, {location.state}, {location.country}",
-            "location_latlng": location.latlng,
+            "ip": client_ip,
+            "location": location.label if location else None,
+            "location_latlng": location.latlng if location else None,
+            "body": body_summary
+            or describe_body(body_bytes, request.headers.get("content-type")),
         }
-
-        # Get the stored body from request state
-        if hasattr(request.state, "body"):
-            body_bytes = request.state.body
-
-            if body_bytes:
-                try:
-                    # Try to parse as JSON
-                    body_str = body_bytes.decode("utf-8")
-                    if body_str.strip():
-                        if request.headers.get("content-type", "").startswith(
-                            "application/json"
-                        ):
-                            try:
-                                request_logging["body"] = json.loads(body_str)
-                            except json.JSONDecodeError as e:
-                                request_logging["body"] = f"<invalid JSON: {e!s}>"
-                        elif request.headers.get("content-type", "").startswith(
-                            "application/x-www-form-urlencoded"
-                        ):
-                            # Parse form data
-                            from urllib.parse import parse_qs
-
-                            parsed = parse_qs(body_str)
-                            request_logging["body"] = {
-                                k: v[0] if len(v) == 1 else v for k, v in parsed.items()
-                            }
-                        else:
-                            request_logging["body"] = body_str
-                    else:
-                        request_logging["body"] = None
-                except (UnicodeDecodeError, json.JSONDecodeError) as e:
-                    request_logging["body"] = f"<error parsing body: {e!s}>"
-            else:
-                request_logging["body"] = None
-        else:
-            request_logging["body"] = None
-
-        return request_logging
 
     async def _log_response(
         self, call_next: Callable, request: Request, request_id: str
@@ -289,79 +281,56 @@ class FastapiLokiMiddleware(BaseHTTPMiddleware):
             "content_length": response.headers.get("content-length", "unknown"),
         }
 
-        # Enhanced response body extraction for different response types
         try:
-            response_body = None
-
-            # Handle StreamingResponse (most common in FastAPI)
-            if hasattr(response, "body_iterator"):
-                # Consume the iterator and rebuild it
-                body_parts = []
-                async for chunk in response.body_iterator:
-                    if isinstance(chunk, bytes):
-                        body_parts.append(chunk)
-                    else:
-                        body_parts.append(str(chunk).encode())
-
-                # Reconstruct the body
-                full_body = b"".join(body_parts)
-
-                # Create new iterator for the actual response
-                async def new_body_iterator():
-                    yield full_body
-
-                response.body_iterator = new_body_iterator()
-
-                # Parse the captured body
-                if full_body:
-                    try:
-                        body_str = full_body.decode("utf-8")
-                        if response.headers.get("content-type", "").startswith(
-                            "application/json"
-                        ):
-                            response_body = json.loads(body_str)
-                        else:
-                            response_body = (
-                                body_str[:1000] + "..."
-                                if len(body_str) > 1000
-                                else body_str
-                            )
-                    except (UnicodeDecodeError, json.JSONDecodeError) as e:
-                        response_body = f"<error parsing body: {e!s}>"
-
-            # Handle Response objects with direct body access
-            elif hasattr(response, "body") and response.body:
-                body_content = response.body
-                if isinstance(body_content, bytes):
-                    body_str = body_content.decode("utf-8")
-                else:
-                    body_str = str(body_content)
-
-                try:
-                    response_body = json.loads(body_str)
-                except json.JSONDecodeError:
-                    response_body = (
-                        body_str[:1000] + "..." if len(body_str) > 1000 else body_str
-                    )
-
-            # Handle PlainTextResponse and other text responses
-            elif hasattr(response, "content"):
-                content = response.content
-                if isinstance(content, bytes):
-                    response_body = content.decode("utf-8")
-                else:
-                    response_body = str(content)
-
-            # Fallback for other response types - provide metadata
-            else:
-                response_body = None
-
-            response_logging["body"] = response_body
-
+            response_logging["body"] = await self._capture_response_body(response)
         except Exception as e:  # noqa: BLE001
             response_logging["body"] = f"<error extracting response body: {e!s}>"
 
         return response, response_logging
+
+    async def _capture_response_body(self, response: Response) -> object:
+        """Capture the response body for logging: JSON is parsed, other text
+        is truncated to 1000 chars by default (as before), configurable with
+        LOKI_MAX_BODY_LOG_SIZE (0 = unlimited).
+
+        Server-sent events are never buffered (buffering an endless stream
+        blocked it); binary payloads are summarised; with
+        LOKI_MAX_BODY_CAPTURE_BYTES set, bigger bodies are not buffered.
+        """
+        content_type = response.headers.get("content-type", "")
+        length = response.headers.get("content-length")
+        text_limit = text_response_log_size()
+
+        if hasattr(response, "body_iterator"):
+            if content_type.startswith("text/event-stream"):
+                return "<streaming response, not captured>"
+            if length is not None and length.isdigit():
+                if exceeds_capture_limit(int(length)):
+                    return f"<body not logged, {length} bytes>"
+                if content_type and not is_textual(content_type):
+                    return (
+                        f"<binary body ({content_type.split(';')[0]}), {length} bytes>"
+                    )
+            elif max_body_capture_bytes() > 0:
+                return "<streaming response, not captured>"
+
+            chunks: list[bytes] = []
+            async for chunk in response.body_iterator:
+                chunks.append(
+                    chunk if isinstance(chunk, bytes) else str(chunk).encode()
+                )
+
+            async def replay():  # type: ignore[no-untyped-def]
+                for chunk in chunks:
+                    yield chunk
+
+            response.body_iterator = replay()
+            return describe_body(b"".join(chunks), content_type, text_limit)
+
+        body = getattr(response, "body", None)
+        if isinstance(body, bytes | bytearray | memoryview):
+            return describe_body(bytes(body), content_type, text_limit)
+        return None
 
     async def _execute_request(
         self, call_next: Callable, request: Request, request_id: str
@@ -395,22 +364,10 @@ class FastapiLokiMiddleware(BaseHTTPMiddleware):
                 "response_status_code": 500,
             }
 
-            if os.getenv("ENABLE_TELEGRAM_NOTIFICATION", "false").lower() == "true":
-                from ..utils.notifications import notify_on_telegram
-
-                environment = os.getenv("LOKI_ENVIRONMENT", "unknown")
-                message = f'<b>ENVIRONNEMENT :</b> <pre language="text">{environment}</pre><b>MODULE:</b> <pre language="text">{request.method} {request.url.path}</pre><b>FONCTIONNALITE :</b> <pre language="text">{request.method} {request.url.path}</pre><b>DETAILS :</b> Internal server error : <pre language="error">{e!s}</pre>'
-                notify_on_telegram(
-                    message=message,
-                    bot_token=str(os.getenv("TELEGRAM_BOT_TOKEN")),
-                    chat_id=str(os.getenv("TELEGRAM_CHAT_ID")),
-                )
+            notify_error_async(request.method, request.url.path, e)
 
             error_message = json.dumps(error_log, default=str)
             self.logger.error(error_message)
-
-            #######################
-            from fastapi.responses import JSONResponse
 
             return JSONResponse(
                 status_code=500,

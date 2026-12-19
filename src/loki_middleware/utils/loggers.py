@@ -1,18 +1,20 @@
 import json
 import logging
 import os
+from typing import Any
 
 from colorama import Fore
-from dict_field_redacter import DictFieldRedacter
 
 from .handlers import console_handler, loki_handler
+from .security import DEFAULT_MASK, env_bool, redact, sensitive_fields_from_env
 
 
 class ConsoleLogger:
     def __init__(self, name="ConsoleLogger"):
         self.logger = logging.getLogger(name)
         self.logger.setLevel(logging.INFO)
-        self.logger.addHandler(console_handler)
+        if console_handler not in self.logger.handlers:
+            self.logger.addHandler(console_handler)
 
     def info(self, message):
         """Log un message INFO"""
@@ -89,15 +91,15 @@ class LokiLogger:
         # Créer le logger
         self.logger = logging.getLogger(name)
         self.logger.setLevel(logging.INFO)
-        self.redact = True
-        self.sensitive_fields = (
-            os.getenv("LOKI_SENSITIVE_FIELDS", "").split(",") if self.redact else []
-        )
-        self.mask_value = os.getenv("LOKI_MASK_VALUE", "****************")
+        self.redact = env_bool("LOKI_REDACT_LOGS", True)
+        self.sensitive_fields = sensitive_fields_from_env()
+        self.mask_value = os.getenv("LOKI_MASK_VALUE", DEFAULT_MASK)
 
         # Controler la santé de Loki avant d'ajouter le handler
         if self.check_health():
-            self.logger.addHandler(loki_handler)
+            # Avoid attaching the same handler twice (duplicate logs in Loki)
+            if loki_handler not in self.logger.handlers:
+                self.logger.addHandler(loki_handler)
         else:
             self.console_logger.warning(
                 f"⚠️  {Fore.YELLOW}Le handler Loki n'a pas été ajouté en raison de problèmes de santé. Les logs ne seront pas envoyés à Loki.{Fore.RESET}"
@@ -105,18 +107,23 @@ class LokiLogger:
 
         # self.logger.addHandler(self.console_handler)
 
-    def redact_sensitive_info(self, message):
-        if not isinstance(message, dict):
+    def redact_sensitive_info(self, message: Any) -> Any:
+        """Mask the keys listed in LOKI_SENSITIVE_FIELDS (dict or JSON string).
+
+        Nothing is masked when the user provides no keys.
+        """
+        if isinstance(message, dict | list):
+            data = message
+        else:
             try:
-                message = json.loads(message)
-            except json.JSONDecodeError as e:
-                self.console_logger.error(
-                    f"{Fore.RED}Erreur lors de la conversion du message en dict: {e}{Fore.RESET}"
-                )
-                return message  # Si on ne peut pas convertir, retourner le message original
-        redactor = DictFieldRedacter(self.sensitive_fields, maskWith=self.mask_value)
-        message = redactor.sanitize(message)
-        return json.dumps(message)
+                data = json.loads(message)
+            except (TypeError, ValueError):
+                return message  # plain text message: nothing structured to redact
+            if not isinstance(data, dict | list):
+                return message
+        return json.dumps(
+            redact(data, self.sensitive_fields, self.mask_value), default=str
+        )
 
     def info(self, message):
         """Log un message INFO"""
