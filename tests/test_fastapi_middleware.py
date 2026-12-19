@@ -189,3 +189,20 @@ def test_geolocation_uses_local_database(full_app, caplog, monkeypatch, tmp_path
         assert log["request_location_latlng"] == [37.4, -122.1]
     finally:
         geoip.reset_locator()
+
+
+def test_text_response_not_truncated_by_default(caplog, monkeypatch):
+    from fastapi.responses import PlainTextResponse
+
+    monkeypatch.delenv("LOKI_MAX_BODY_LOG_SIZE", raising=False)
+    monkeypatch.delenv("LOKI_MAX_BODY_CAPTURE_BYTES", raising=False)
+    app = FastAPI()
+    app.add_middleware(FastapiLokiMiddleware)
+
+    @app.get("/big")
+    def big() -> PlainTextResponse:
+        return PlainTextResponse("x" * 50_000)
+
+    with caplog.at_level(logging.INFO):
+        TestClient(app).get("/big")
+    assert _last_log(caplog)["response_body"] == "x" * 50_000

@@ -27,6 +27,9 @@ Middleware that captures detailed HTTP request/response data and geolocation, se
 
 ## 📦 Installation
 
+> **Upgrading from 0.1.11 or earlier in production?** Follow the step-by-step
+> [migration guide](MIGRATION.md).
+
 ```bash
 pip install loki-middleware
 ```
@@ -87,9 +90,9 @@ REQUEST_HOST=api.example.com
 LOKI_SENSITIVE_FIELDS=password,token,authorization
 LOKI_MASK_VALUE=********
 
-# Optional body limits (unset = everything is logged, as before)
-LOKI_MAX_BODY_LOG_SIZE=10000          # chars kept in the log for a body
-LOKI_MAX_BODY_CAPTURE_BYTES=1048576   # bodies above this are not buffered
+# Optional body limits. NOT set by default: bodies are logged in full.
+# LOKI_MAX_BODY_LOG_SIZE=10000          # chars kept in the log for a body
+# LOKI_MAX_BODY_CAPTURE_BYTES=1048576   # bodies above this are not buffered
 
 # Client IP: X-Real-IP, then the first X-Forwarded-For entry (default).
 # Hardening if your app is reachable without a proxy, or behind N proxies:
@@ -208,7 +211,7 @@ The middleware contains a placeholder for extracting OpenTelemetry trace/span co
 ## 📈 Performance Considerations
 
 - **Geolocation**: local MMDB lookups (microseconds) with an in-process LRU cache — no network call per request
-- **Body size limits**: bodies are logged in full by default (non-JSON FastAPI responses are truncated at 1000 chars, as before); set `LOKI_MAX_BODY_LOG_SIZE` / `LOKI_MAX_BODY_CAPTURE_BYTES` to cap them. Multipart uploads are summarised instead of dumped
+- **Body size limits**: none by default — request and response bodies are logged in full. If you need to cap log volume or memory, set `LOKI_MAX_BODY_LOG_SIZE` and/or `LOKI_MAX_BODY_CAPTURE_BYTES`. Multipart uploads are summarised instead of dumped
 - **Streaming responses**: server-sent events are passed through untouched (buffering them blocked the stream)
 - **Client disconnections**: Gracefully handled without errors
 
